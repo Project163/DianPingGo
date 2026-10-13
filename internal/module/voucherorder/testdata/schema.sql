@@ -10,5 +10,6 @@ CREATE TABLE `tb_voucher_order` (
     `refund_time` datetime DEFAULT NULL COMMENT '退款时间',
     `update_time` timestamp NOT NULL DEFAULT CURRENT_TIMESTAMP ON UPDATE CURRENT_TIMESTAMP COMMENT '更新时间',
     PRIMARY KEY (`id`),
-    KEY `idx_user_voucher` (`user_id`, `voucher_id`)
+    KEY `idx_user_voucher` (`user_id`, `voucher_id`),
+    UNIQUE (`user_id`, `voucher_id`)
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_general_ci COMMENT='优惠券订单表';

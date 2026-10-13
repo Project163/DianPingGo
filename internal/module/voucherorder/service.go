@@ -28,11 +28,6 @@ type SeckillVoucherRepository interface {
 	DeductStock(ctx context.Context, voucherID uint64) (bool, error)
 }
 
-// 先用SISMEMBER来判断用户是否已经下过单
-// 如果已经下过单，返回2表示重复下单
-// 如果没下过单，继续判断库存是否足够
-// 如果库存不足，返回1表示库存不足
-// 如果库存足够，扣减库存，SADD用户ID到订单集合中，XADD消息到Stream中，返回0表示下单成功
 var SeckillLuaScript = redis.NewScript(`
 local activityKey = KEYS[1]
 local orderKey = KEYS[2]
@@ -96,12 +91,35 @@ if stock <= 0 then
     return 1
 end
 
-redis.call('HINCRBY', activityKey, 'stock', -1)
-redis.call('SADD', orderKey, userId)
-redis.call('XADD', streamKey, '*',
+local result_hincrby = redis.pcall('HINCRBY', activityKey, 'stock', -1)
+if type(result_hincrby) == 'table' and result_hincrby.err then
+	return 7
+end
+
+local result_sadd = redis.pcall('SADD', orderKey, userId)
+if type(result_sadd) == 'table' and result_sadd.err then
+	local restored = redis.pcall('HINCRBY', activityKey, 'stock', 1)
+	if type(restored) == 'table' and restored.err then
+		return 8
+	end
+	return 7
+end
+
+local result_xadd = redis.pcall('XADD', streamKey, '*',
     'user_id', userId,
     'voucher_id', voucherId,
     'order_id', orderId)
+if type(result_xadd) == 'table' and result_xadd.err then
+	local restored = redis.pcall('HINCRBY', activityKey, 'stock', 1)
+	local removed = redis.pcall('SREM', orderKey, userId)
+	if type(restored) == 'table' and restored.err then
+		return 8
+	end
+	if type(removed) == 'table' and removed.err then
+		return 8
+	end
+	return 7
+end
 
 return 0
 `)
@@ -192,11 +210,10 @@ func (s *Service) SeckillVoucher(
 	}
 
 	voucherText := strconv.FormatUint(voucherID, 10)
-	userText := strconv.FormatUint(userID, 10)
 
 	keys := []string{
 		seckillvoucher.ActivityKey(voucherID),
-		"seckill:order:" + voucherText + ":" + userText,
+		"seckill:order:" + voucherText,
 		StreamOrderKey,
 	}
 
@@ -221,6 +238,11 @@ func (s *Service) SeckillVoucher(
 	case SeckillEnded:
 		return 0, &errmsg.ErrSeckillEnded
 	case SeckillDataError:
+		return 0, &errmsg.ErrInternalSec
+	case SeckillRedisError:
+		return 0, &errmsg.ErrInternalSec
+	case SeckillUnexpectedError:
+		// TODO: BLOCKED
 		return 0, &errmsg.ErrInternalSec
 	default:
 		return 0, &errmsg.ErrInternalSec
