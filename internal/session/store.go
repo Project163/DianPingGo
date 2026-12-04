@@ -3,6 +3,7 @@ package session
 import (
 	"context"
 	"dianping/pkg/errmsg"
+	_ "embed"
 	"errors"
 	"fmt"
 	"strconv"
@@ -38,7 +39,7 @@ type Store struct {
 	cfg Config
 }
 
-// go:embed authenticate.lua
+//go:embed authenticate.lua
 var authenticateLua string
 var authenticateScript = redis.NewScript(authenticateLua)
 

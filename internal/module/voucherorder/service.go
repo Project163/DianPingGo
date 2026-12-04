@@ -3,17 +3,18 @@ package voucherorder
 import (
 	"context"
 	"errors"
+	"fmt"
 	"log"
 	"strconv"
-	"strings"
 	"sync"
-	"time"
 
 	"dianping/internal/module/seckillvoucher"
 	"dianping/internal/tx"
 	"dianping/pkg/errmsg"
 	"dianping/pkg/idgen"
 
+	"github.com/go-sql-driver/mysql"
+	"github.com/google/uuid"
 	"github.com/redis/go-redis/v9"
 )
 
@@ -143,10 +144,8 @@ type Service struct {
 	txManager   tx.Manager
 
 	mu      sync.Mutex
-	started bool
-
-	ctx    context.Context
-	cancel context.CancelFunc
+	workers sync.WaitGroup
+	cancel  context.CancelFunc
 }
 
 func NewService(repo VoucherOrderRepository, seckillRepo SeckillVoucherRepository, rdb redis.Cmdable, idWorker *idgen.RedisIDWorker, txManager tx.Manager) *Service {
@@ -159,39 +158,37 @@ func NewService(repo VoucherOrderRepository, seckillRepo SeckillVoucherRepositor
 	}
 }
 
-// Start 启动服务，创建消费者组并启动消息消费 goroutine，消费者组的消息来自Lua脚本(XADD)
-func (s *Service) Start() {
+// Start 创建消费者组并启动订单消费。
+func (s *Service) Start() error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	if s.started {
-		return
-	}
-	s.ctx, s.cancel = context.WithCancel(context.Background())
-
-	// 在服务启动时创建消费者组，组键为 StreamOrderKey，组名为 StreamGroupName，起始ID为 "0"
-	if err := s.rdb.XGroupCreateMkStream(context.Background(), StreamOrderKey, StreamGroupName, "0").Err(); err != nil {
-		if !strings.HasPrefix(err.Error(), "BUSYGROUP") {
-			log.Printf("创建消费者组失败：%v", err)
-			return
-		}
+	if s.cancel != nil {
+		return nil
 	}
 
-	s.started = true
+	setupCtx, cancelSetup := context.WithTimeout(context.Background(), orderRedisTimeout)
+	defer cancelSetup()
+	if err := s.rdb.XGroupCreateMkStream(setupCtx, StreamOrderKey, StreamGroupName, "0").Err(); err != nil && !redis.HasErrorPrefix(err, "BUSYGROUP") {
+		return fmt.Errorf("创建订单消费者组: %w", err)
+	}
 
-	go s.consumeNewMessages()
-	go s.consumePendingMessages()
+	ctx, cancel := context.WithCancel(context.Background())
+	s.cancel = cancel
+	instanceID := uuid.NewString()
+	s.workers.Go(func() { s.consumeNewMessages(ctx, "order-new-"+instanceID) })
+	s.workers.Go(func() { s.consumePendingMessages(ctx, "order-recover-"+instanceID) })
+	return nil
 }
 
 func (s *Service) Stop() {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	if !s.started {
+	if s.cancel == nil {
 		return
 	}
-	if s.cancel != nil {
-		s.cancel()
-	}
-	s.started = false
+	s.cancel()
+	s.workers.Wait()
+	s.cancel = nil
 }
 
 // SeckillVoucher 处理秒杀优惠券请求，接受优惠券ID和用户ID作为参数，调用Lua脚本进行秒杀逻辑，并返回订单ID或错误
@@ -249,9 +246,20 @@ func (s *Service) SeckillVoucher(
 	}
 }
 
-// CreateVoucherOrder 在数据库中创建一个新的优惠券订单记录，接受上下文和优惠券订单对象作为参数，返回错误
+var (
+	errOrderBusy         = errors.New("订单正在处理")
+	errOrderStateUnknown = errors.New("订单落库状态待确认")
+	errOrderIDCollision  = errors.New("订单 ID 与已存在订单的用户或优惠券不一致")
+	errOrderConflict     = errors.New("用户已拥有该券的另一笔订单")
+)
+
+// CreateVoucherOrder 在同一事务中插入订单并扣减库存。
 func (s *Service) CreateVoucherOrder(ctx context.Context, order *VoucherOrder) error {
-	return s.txManager.Transaction(ctx, func(ctx context.Context) error {
+	readyToCommit := false
+	err := s.txManager.Transaction(ctx, func(ctx context.Context) error {
+		if err := s.repo.CreateVoucherOrder(ctx, order); err != nil {
+			return err
+		}
 		ok, err := s.seckillRepo.DeductStock(ctx, order.VoucherID)
 		if err != nil {
 			return err
@@ -259,185 +267,103 @@ func (s *Service) CreateVoucherOrder(ctx context.Context, order *VoucherOrder) e
 		if !ok {
 			return &errmsg.ErrNoStock
 		}
-		return s.repo.CreateVoucherOrder(ctx, order)
+		readyToCommit = true
+		return nil
 	})
+	if err != nil && readyToCommit {
+		return fmt.Errorf("%w: %w", errOrderStateUnknown, err)
+	}
+	return err
 }
 
-// GetVoucherOrderByID 根据订单ID查询优惠券订单，接受上下文和订单ID作为参数，返回优惠券订单对象和错误
+// GetVoucherOrderByID 根据订单 ID 查询优惠券订单。
 func (s *Service) GetVoucherOrderByID(ctx context.Context, orderID uint64) (*VoucherOrder, error) {
 	order, err := s.repo.GetVoucherOrderByID(ctx, orderID)
-	if order == nil {
-		return nil, &errmsg.ErrOrderNotFound
-	}
 	if err != nil {
 		return nil, err
+	}
+	if order == nil {
+		return nil, &errmsg.ErrOrderNotFound
 	}
 	return order, nil
 }
 
-// HandleVoucherOrder 处理优惠券订单，实现一人一单
+// HandleVoucherOrder 落库并确认重投订单的身份。
 func (s *Service) HandleVoucherOrder(ctx context.Context, order *VoucherOrder) error {
-	// 对于单条订单，用分布式锁来控制同一用户的并发请求，锁的键为 LockOrderKey + userID，过期时间为 10 秒
 	lockKey := LockOrderKey + strconv.FormatUint(order.UserID, 10)
-	ok, err := s.rdb.SetNX(ctx, lockKey, order.UserID, 10*time.Second).Result()
+	token := uuid.NewString()
+	lockCtx, cancelLock := context.WithTimeout(ctx, orderRedisTimeout)
+	locked, err := s.rdb.SetNX(lockCtx, lockKey, token, orderLockTTL).Result()
+	cancelLock()
 	if err != nil {
 		return err
 	}
-	if !ok {
-		return &errmsg.ErrRepeatedOrder
+	if !locked {
+		lookupCtx, cancel := context.WithTimeout(ctx, orderLookupTimeout)
+		defer cancel()
+		committed, err := s.orderCommitted(lookupCtx, order)
+		if committed || errors.Is(err, errOrderIDCollision) {
+			return err
+		}
+		if err != nil {
+			return fmt.Errorf("%w: %w", errOrderBusy, err)
+		}
+		return errOrderBusy
 	}
 	defer func() {
-		unlockScript.Run(ctx, s.rdb, []string{lockKey}, order.UserID)
+		// 事务超时或服务停机后仍尝试释放锁，Redis 不可用时由 TTL 兜底。
+		unlockCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), orderRedisTimeout)
+		defer cancel()
+		if err := unlockScript.Run(unlockCtx, s.rdb, []string{lockKey}, token).Err(); err != nil {
+			log.Printf("[voucherorder] 释放订单 %d 的锁失败: %v", order.ID, err)
+		}
 	}()
 
-	return s.CreateVoucherOrder(ctx, order)
-}
-
-func (s *Service) consumeNewMessages() {
-	// 处理新消息的逻辑
-	for {
-		select {
-		case <-s.ctx.Done():
-			return
-		default:
-			// 读取新消息并处理
-		}
-
-		msgs, err := s.rdb.XReadGroup(s.ctx, &redis.XReadGroupArgs{
-			Group:    StreamGroupName,
-			Consumer: StreamConsumerName,
-			Streams:  []string{StreamOrderKey, ">"},
-			Count:    1,
-			Block:    2 * time.Second,
-		}).Result()
-
-		if err != nil {
-			if errors.Is(err, context.Canceled) {
-				return
-			}
-			if errors.Is(err, redis.Nil) {
-				continue
-			}
-			log.Printf("读取Stream新消息失败：%v", err)
-			continue
-		}
-
-		for _, msg := range msgs[0].Messages {
-			order := ParseMessage(msg.Values)
-			s.processMessage(s.ctx, msg.ID, order)
-		}
-	}
-}
-
-func (s *Service) consumePendingMessages() {
-	// 处理待处理消息的逻辑
-	ticker := time.NewTicker(1 * time.Second)
-	defer ticker.Stop()
-	for {
-		select {
-		case <-s.ctx.Done():
-			s.processPendingList()
-			return
-		case <-ticker.C:
-			s.processPendingList()
-		}
-	}
-}
-
-func (s *Service) processPendingList() {
-	ctx := context.Background()
-	// 通过“0”得到已投递但未处理的消息列表
-	msgs, err := s.rdb.XReadGroup(ctx, &redis.XReadGroupArgs{
-		Group:    StreamGroupName,
-		Consumer: StreamConsumerName,
-		Streams:  []string{StreamOrderKey, "0"},
-		Count:    int64(PendingBatchSize),
-		Block:    0,
-	}).Result()
-
-	if err != nil || len(msgs) == 0 || len(msgs[0].Messages) == 0 {
-		return
-	}
-	// 对于每条待处理的消息，进行处理
-	for _, msg := range msgs[0].Messages {
-		order := ParseMessage(msg.Values)
-		s.processMessage(ctx, msg.ID, order)
-	}
-}
-
-// processMessage 处理单条消息，调用 HandleVoucherOrder 方法处理订单，并根据处理结果进行确认或重试
-func (s *Service) processMessage(ctx context.Context, msgID string, order *VoucherOrder) {
-	if order == nil {
-		// 对于无法解析的消息，直接确认并删除，避免阻塞消费者组
-		s.rdb.XAck(ctx, StreamOrderKey, StreamGroupName, msgID)
-		return
-	}
-
-	err := s.HandleVoucherOrder(ctx, order)
+	txCtx, cancelTx := context.WithTimeout(ctx, orderTxTimeout)
+	err = s.CreateVoucherOrder(txCtx, order)
+	cancelTx()
 	if err == nil {
-		// 处理成功，确认消息
-		s.rdb.XAck(ctx, StreamOrderKey, StreamGroupName, msgID)
-		s.rdb.HDel(ctx, RetryKey, msgID)
-		return
+		return nil
+	}
+	var mysqlErr *mysql.MySQLError
+	duplicate := errors.As(err, &mysqlErr) && mysqlErr.Number == 1062
+	if !duplicate && !errors.Is(err, errOrderStateUnknown) {
+		return err
 	}
 
-	// 判断是否为永久性错误，如果是，则将消息移动到死信队列，并确认消息
-	if isPermanentError(err) {
-		s.moveToDLQ(ctx, msgID, order, err, -1)
-		s.rdb.XAck(ctx, StreamOrderKey, StreamGroupName, msgID)
-		s.rdb.HDel(ctx, RetryKey, msgID)
-		log.Printf("[voucherorder] 订单 %d 重试%d次后仍重试，已加入DLQ：%v",
-			order.ID, -1, err)
-		return
+	// 在事务外查主库，使用新的时限确认提交结果或唯一键冲突。
+	lookupCtx, cancelLookup := context.WithTimeout(ctx, orderLookupTimeout)
+	defer cancelLookup()
+	committed, lookupErr := s.orderCommitted(lookupCtx, order)
+	if committed || errors.Is(lookupErr, errOrderIDCollision) {
+		return lookupErr
 	}
-	// 对于非永久性错误，增加重试计数
-	retryCount, _ := s.rdb.HIncrBy(ctx, RetryKey, msgID, 1).Result()
-	if retryCount > MaxRetries {
-		// 超过最大重试次数，将消息移动到死信队列，并确认消息
-		s.moveToDLQ(ctx, msgID, order, err, int(retryCount))
-		s.rdb.XAck(ctx, StreamOrderKey, StreamGroupName, msgID)
-		s.rdb.HDel(ctx, RetryKey, msgID)
-		log.Printf("[voucherorder] 订单 %d 重试%d次后仍重试，已加入DLQ：%v",
-			order.ID, retryCount, err)
-		return
+	if lookupErr != nil {
+		return fmt.Errorf("%w: %w", errOrderStateUnknown, lookupErr)
 	}
-
-	log.Printf("[voucherorder] 订单 %d 处理失败(第%d/%d次): %v，留在PEL等待重试",
-		order.ID, 1, MaxRetries, err)
+	if errors.Is(err, errOrderStateUnknown) {
+		return err
+	}
+	count, lookupErr := s.repo.CountByUserAndVoucher(lookupCtx, order.UserID, order.VoucherID)
+	if lookupErr != nil {
+		return fmt.Errorf("%w: %w", errOrderStateUnknown, lookupErr)
+	}
+	if count > 0 {
+		return errOrderConflict
+	}
+	return fmt.Errorf("%w: %w", errOrderStateUnknown, err)
 }
 
-func isPermanentError(err error) bool {
-	var ce *errmsg.CustomError
-	// 使用 errors.As 检查错误类型，如果是自定义错误类型，则根据具体的错误类型判断是否为永久性错误
-	if errors.As(err, &ce) {
-		switch {
-		case ce.BusinessCode == errmsg.ErrNoStock.BusinessCode:
-			return true
-		case ce.BusinessCode == errmsg.ErrRepeatedOrder.BusinessCode:
-			return true
-		case ce.BusinessCode == errmsg.ErrInvalidParam.BusinessCode:
-			return true
-		default:
-			return false
-		}
+// orderCommitted 检查已经提交的订单，订单 ID 相同但归属不同属于数据冲突。
+func (s *Service) orderCommitted(ctx context.Context, order *VoucherOrder) (bool, error) {
+	existing, err := s.repo.GetVoucherOrderByID(ctx, order.ID)
+	if err != nil || existing == nil {
+		return false, err
 	}
-	return false
-}
-
-// moveToDLQ 将处理失败的消息移动到死信队列，记录原始消息ID、订单信息、错误信息和重试次数
-func (s *Service) moveToDLQ(ctx context.Context, msgID string, order *VoucherOrder, err error, retryCount int) {
-	s.rdb.XAdd(ctx, &redis.XAddArgs{
-		Stream: DeadStreamKey,
-		Values: map[string]interface{}{
-			"original_id": msgID,
-			"user_id":     order.UserID,
-			"voucher_id":  order.VoucherID,
-			"order_id":    order.ID,
-			"error":       err.Error(),
-			"retry_count": retryCount,
-			"moved_at":    time.Now().Unix(),
-		},
-	})
+	if existing.UserID != order.UserID || existing.VoucherID != order.VoucherID {
+		return false, errOrderIDCollision
+	}
+	return true, nil
 }
 
 // ParseMessage 解析Redis Stream消息，将消息内容转换为VoucherOrder对象，便于后续处理
@@ -445,11 +371,11 @@ func ParseMessage(values map[string]interface{}) *VoucherOrder {
 	if values == nil {
 		return nil
 	}
-	vid, _ := strconv.ParseUint(strVal(values["voucher_id"]), 10, 64)
-	uid, _ := strconv.ParseUint(strVal(values["user_id"]), 10, 64)
-	oid, _ := strconv.ParseUint(strVal(values["order_id"]), 10, 64)
+	vid, vidErr := strconv.ParseUint(strVal(values["voucher_id"]), 10, 64)
+	uid, uidErr := strconv.ParseUint(strVal(values["user_id"]), 10, 64)
+	oid, oidErr := strconv.ParseUint(strVal(values["order_id"]), 10, 64)
 
-	if vid == 0 || uid == 0 || oid == 0 {
+	if vidErr != nil || uidErr != nil || oidErr != nil || vid == 0 || uid == 0 || oid == 0 {
 		return nil
 	}
 	return &VoucherOrder{

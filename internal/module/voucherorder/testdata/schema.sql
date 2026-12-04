@@ -13,3 +13,13 @@ CREATE TABLE `tb_voucher_order` (
     KEY `idx_user_voucher` (`user_id`, `voucher_id`),
     UNIQUE (`user_id`, `voucher_id`)
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_general_ci COMMENT='优惠券订单表';
+
+CREATE TABLE `tb_seckill_voucher` (
+    `voucher_id` bigint(20) unsigned NOT NULL,
+    `stock` int(10) unsigned NOT NULL,
+    `begin_time` datetime NOT NULL,
+    `end_time` datetime NOT NULL,
+    `create_time` timestamp NOT NULL DEFAULT CURRENT_TIMESTAMP,
+    `update_time` timestamp NOT NULL DEFAULT CURRENT_TIMESTAMP ON UPDATE CURRENT_TIMESTAMP,
+    PRIMARY KEY (`voucher_id`)
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_general_ci;

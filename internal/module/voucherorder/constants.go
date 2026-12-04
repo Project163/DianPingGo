@@ -1,9 +1,10 @@
 package voucherorder
 
+import "time"
+
 const (
-	StreamOrderKey     = "stream:orders" // 订单消息队列
-	StreamGroupName    = "g1"            // 消费组名称
-	StreamConsumerName = "c1"            // 消费者名称
+	StreamOrderKey  = "stream:orders" // 订单消息队列
+	StreamGroupName = "g1"            // 消费组名称
 
 	LockOrderKey = "lock:order:" // 分布式锁的Redis key模板
 
@@ -20,5 +21,12 @@ const (
 	MaxRetries       = 3                    // 最大重试次数
 	RetryKey         = "stream:order:retry" // 重试计数的Redis key
 	DeadStreamKey    = "stream:order:dead"  // 死信队列的Redis key
-	PendingBatchSize = 5                    // 批量处理待处理消息的数量
+	PendingBatchSize = 5                    // 每轮最多领取的待处理消息数
+
+	pendingScanInterval = time.Second
+	pendingMinIdle      = 30 * time.Second
+	orderLockTTL        = 10 * time.Second
+	orderTxTimeout      = 5 * time.Second
+	orderLookupTimeout  = 2 * time.Second
+	orderRedisTimeout   = 2 * time.Second
 )

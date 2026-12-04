@@ -6,7 +6,14 @@ import (
 	"context"
 	"path/filepath"
 	"testing"
+	"time"
 
+	"dianping/internal/module/seckillvoucher"
+	"dianping/internal/tx"
+	"dianping/pkg/errmsg"
+
+	"github.com/alicebob/miniredis/v2"
+	"github.com/redis/go-redis/v9"
 	"github.com/stretchr/testify/require"
 	tc "github.com/testcontainers/testcontainers-go"
 	tcmysql "github.com/testcontainers/testcontainers-go/modules/mysql"
@@ -14,13 +21,13 @@ import (
 	"gorm.io/gorm"
 )
 
-func setUpVoucherOrderRepo(t *testing.T) (*Repository, *gorm.DB) {
+func setUpVoucherOrderDB(t *testing.T) *gorm.DB {
 	t.Helper()
 
 	ctx := context.Background()
 
 	ctr, err := tcmysql.Run(ctx,
-		"mysql:8.0.36",
+		"mysql:5.7",
 		tcmysql.WithDatabase("dianping_test"),
 		tcmysql.WithUsername("test"),
 		tcmysql.WithPassword("test"),
@@ -35,7 +42,15 @@ func setUpVoucherOrderRepo(t *testing.T) (*Repository, *gorm.DB) {
 	require.NoError(t, err)
 	db, err := gorm.Open(gormmysql.Open(dsn), &gorm.Config{})
 	require.NoError(t, err)
+	sqlDB, err := db.DB()
+	require.NoError(t, err)
+	t.Cleanup(func() { require.NoError(t, sqlDB.Close()) })
+	return db
+}
 
+func setUpVoucherOrderRepo(t *testing.T) (*Repository, *gorm.DB) {
+	t.Helper()
+	db := setUpVoucherOrderDB(t)
 	tx := db.Begin()
 	require.NoError(t, tx.Error)
 	t.Cleanup(func() {
@@ -91,21 +106,18 @@ func TestRepository_CountByUserAndVoucher(t *testing.T) {
 		repo, db := setUpVoucherOrderRepo(t)
 		ctx := context.Background()
 
-		// Insert 3 orders for same user+voucher combo
 		orders := []VoucherOrder{
 			{ID: 1, UserID: 10, VoucherID: 50, PayType: 1, Status: 0},
-			{ID: 2, UserID: 10, VoucherID: 50, PayType: 1, Status: 0},
-			{ID: 3, UserID: 10, VoucherID: 50, PayType: 1, Status: 0},
 			{ID: 4, UserID: 10, VoucherID: 99, PayType: 1, Status: 0},
 			{ID: 5, UserID: 20, VoucherID: 50, PayType: 1, Status: 0},
 		}
 		err := db.WithContext(ctx).Create(&orders).Error
 		require.NoError(t, err)
 
-		// User 10, Voucher 50 -> 3 orders
+		// User 10, Voucher 50 -> 1 order
 		count, err := repo.CountByUserAndVoucher(ctx, 10, 50)
 		require.NoError(t, err)
-		require.Equal(t, int64(3), count)
+		require.Equal(t, int64(1), count)
 
 		// User 10, Voucher 99 -> 1 order
 		count, err = repo.CountByUserAndVoucher(ctx, 10, 99)
@@ -158,5 +170,98 @@ func TestRepository_GetVoucherOrderByID(t *testing.T) {
 		got, err := repo.GetVoucherOrderByID(ctx, 999999)
 		require.NoError(t, err)
 		require.Nil(t, got)
+	})
+}
+
+// synchronizedInsert holds both transactions immediately before the real insert.
+type synchronizedInsert struct {
+	VoucherOrderRepository
+	arrived chan struct{}
+	release chan struct{}
+}
+
+func (r *synchronizedInsert) CreateVoucherOrder(ctx context.Context, order *VoucherOrder) error {
+	r.arrived <- struct{}{}
+	select {
+	case <-r.release:
+		return r.VoucherOrderRepository.CreateVoucherOrder(ctx, order)
+	case <-ctx.Done():
+		return ctx.Err()
+	}
+}
+
+func TestMySQLVoucherOrderTransactions(t *testing.T) {
+	db := setUpVoucherOrderDB(t)
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+
+	mr := miniredis.RunT(t)
+	rdb := redis.NewClient(&redis.Options{Addr: mr.Addr()})
+	t.Cleanup(func() { require.NoError(t, rdb.Close()) })
+	repo := NewRepository(db)
+	svc := NewService(repo, seckillvoucher.NewRepository(db), rdb, nil, tx.NewGormManager(db))
+
+	seedStock := func(voucherID, stock int) {
+		t.Helper()
+		require.NoError(t, db.WithContext(ctx).Exec(
+			"INSERT INTO tb_seckill_voucher (voucher_id, stock, begin_time, end_time) VALUES (?, ?, NOW(), NOW())",
+			voucherID, stock).Error)
+	}
+	assertState := func(voucherID, stock int, orderIDs ...uint64) {
+		t.Helper()
+		var actualStock int
+		require.NoError(t, db.WithContext(ctx).Raw("SELECT stock FROM tb_seckill_voucher WHERE voucher_id = ?", voucherID).Scan(&actualStock).Error)
+		require.Equal(t, stock, actualStock)
+		var ids []uint64
+		require.NoError(t, db.WithContext(ctx).Model(&VoucherOrder{}).Where("voucher_id = ?", voucherID).Order("id").Pluck("id", &ids).Error)
+		require.ElementsMatch(t, orderIDs, ids)
+	}
+
+	t.Run("replay after stock exhaustion and conflicting order", func(t *testing.T) {
+		seedStock(100, 1)
+		order := &VoucherOrder{ID: 1001, UserID: 10, VoucherID: 100}
+		require.NoError(t, svc.HandleVoucherOrder(ctx, order))
+		require.NoError(t, svc.HandleVoucherOrder(ctx, order))
+		require.ErrorIs(t, svc.HandleVoucherOrder(ctx, &VoucherOrder{ID: 1002, UserID: 10, VoucherID: 100}), errOrderConflict)
+		require.ErrorIs(t, svc.HandleVoucherOrder(ctx, &VoucherOrder{ID: 1001, UserID: 11, VoucherID: 100}), errOrderIDCollision)
+		assertState(100, 0, 1001)
+	})
+
+	t.Run("no stock rolls back insert", func(t *testing.T) {
+		seedStock(200, 0)
+		err := svc.HandleVoucherOrder(ctx, &VoucherOrder{ID: 2001, UserID: 20, VoucherID: 200})
+		require.ErrorIs(t, err, &errmsg.ErrNoStock)
+		assertState(200, 0)
+	})
+
+	t.Run("concurrent transactions and redelivery", func(t *testing.T) {
+		seedStock(300, 2)
+		barrier := &synchronizedInsert{VoucherOrderRepository: repo, arrived: make(chan struct{}, 2), release: make(chan struct{})}
+		concurrentSvc := NewService(barrier, seckillvoucher.NewRepository(db), rdb, nil, tx.NewGormManager(db))
+		orders := []*VoucherOrder{{ID: 3001, UserID: 30, VoucherID: 300}, {ID: 3002, UserID: 30, VoucherID: 300}}
+		results := make(chan error, 2)
+		for _, order := range orders {
+			go func(order *VoucherOrder) { results <- concurrentSvc.CreateVoucherOrder(ctx, order) }(order)
+		}
+		for i := 0; i < 2; i++ {
+			select {
+			case <-barrier.arrived:
+			case <-ctx.Done():
+				close(barrier.release)
+				t.Fatal(ctx.Err())
+			}
+		}
+		close(barrier.release)
+		first, second := <-results, <-results
+		require.True(t, (first == nil) != (second == nil), "expected one committed transaction: %v, %v", first, second)
+		var winner VoucherOrder
+		require.NoError(t, db.WithContext(ctx).Where("user_id = ? AND voucher_id = ?", 30, 300).First(&winner).Error)
+		loser := orders[0]
+		if loser.ID == winner.ID {
+			loser = orders[1]
+		}
+		require.NoError(t, svc.HandleVoucherOrder(ctx, &winner))
+		require.ErrorIs(t, svc.HandleVoucherOrder(ctx, loser), errOrderConflict)
+		assertState(300, 1, winner.ID)
 	})
 }

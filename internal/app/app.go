@@ -75,6 +75,7 @@ func (a *App) Start() error {
 		100, // queue size，当前 20 可能偏小
 		0.2,
 	)
+	defer refreshPool.Shutdown()
 
 	metrics := cache.NoopMetrics{} // Prometheus/OTel 实现
 	logger := slog.Default()
@@ -148,7 +149,11 @@ func (a *App) Start() error {
 	blogSrv := blog.NewService(blogRepo, infra.RedisClient, userSrv, followSrv)
 	blogHandler := blog.NewHandler(blogSrv)
 
-	a.voucherOrderSrv.Start()
+	if err := a.voucherOrderSrv.Start(); err != nil {
+		return err
+	}
+	defer a.voucherOrderSrv.Stop()
+
 	initTaskRepo := seckillvoucher.NewInitTaskRepository(a.db)
 	initService := seckillvoucher.NewInitService(
 		initTaskRepo,
@@ -228,12 +233,6 @@ func (a *App) Start() error {
 		if runErr == nil {
 			runErr = err
 		}
-	}
-
-	refreshPool.Shutdown()
-
-	if a.voucherOrderSrv != nil {
-		a.voucherOrderSrv.Stop()
 	}
 
 	return runErr

@@ -125,8 +125,7 @@ func TestHandler_SeckillVoucher(t *testing.T) {
 	t.Run("seckill voucher successfully", func(t *testing.T) {
 		r, _, mr := setUpVoucherOrderHandler(t)
 
-		// Pre-set stock in Redis so the Lua script finds it
-		mr.Set("seckill:stock:100", "10")
+		activityKey := setUpReadySeckillActivity(mr, 100, 10)
 
 		reqBody := []byte(`{"voucher_id": 100}`)
 		req := httptest.NewRequest(http.MethodPost, "/api/voucher-order/seckill/100", bytes.NewBuffer(reqBody))
@@ -141,9 +140,7 @@ func TestHandler_SeckillVoucher(t *testing.T) {
 		// data is the order ID from idWorker
 		require.NotNil(t, body["data"])
 
-		// Verify stock was decremented
-		stockAfter, _ := mr.Get("seckill:stock:100")
-		require.Equal(t, "9", stockAfter)
+		require.Equal(t, "9", mr.HGet(activityKey, "stock"))
 	})
 
 	t.Run("seckill voucher without auth returns ErrUnauthorized", func(t *testing.T) {
@@ -195,8 +192,7 @@ func TestHandler_SeckillVoucher(t *testing.T) {
 	t.Run("seckill voucher with no stock returns error", func(t *testing.T) {
 		r, _, mr := setUpVoucherOrderHandler(t)
 
-		// Pre-set stock to zero
-		mr.Set("seckill:stock:100", "0")
+		setUpReadySeckillActivity(mr, 100, 0)
 
 		reqBody := []byte(`{"voucher_id": 100}`)
 		req := httptest.NewRequest(http.MethodPost, "/api/voucher-order/seckill/100", bytes.NewBuffer(reqBody))
@@ -214,8 +210,7 @@ func TestHandler_SeckillVoucher(t *testing.T) {
 	t.Run("seckill voucher repeated order returns error", func(t *testing.T) {
 		r, _, mr := setUpVoucherOrderHandler(t)
 
-		// Pre-set stock
-		mr.Set("seckill:stock:200", "5")
+		setUpReadySeckillActivity(mr, 200, 5)
 
 		// First order succeeds
 		reqBody := []byte(`{"voucher_id": 200}`)
