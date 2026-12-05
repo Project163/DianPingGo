@@ -26,13 +26,22 @@ import (
 
 type mockVoucherOrderRepo struct {
 	createVoucherOrderFunc    func(ctx context.Context, order *VoucherOrder) error
+	createVoucherOrdersFunc   func(ctx context.Context, orders []*VoucherOrder) error
 	countByUserAndVoucherFunc func(ctx context.Context, userID uint64, voucherID uint64) (int64, error)
 	getVoucherOrderByIDFunc   func(ctx context.Context, orderID uint64) (*VoucherOrder, error)
+	getVoucherOrdersByIDsFunc func(ctx context.Context, orderIDs []uint64) ([]*VoucherOrder, error)
 }
 
 func (m *mockVoucherOrderRepo) CreateVoucherOrder(ctx context.Context, order *VoucherOrder) error {
 	if m.createVoucherOrderFunc != nil {
 		return m.createVoucherOrderFunc(ctx, order)
+	}
+	return nil
+}
+
+func (m *mockVoucherOrderRepo) CreateVoucherOrders(ctx context.Context, orders []*VoucherOrder) error {
+	if m.createVoucherOrdersFunc != nil {
+		return m.createVoucherOrdersFunc(ctx, orders)
 	}
 	return nil
 }
@@ -51,9 +60,17 @@ func (m *mockVoucherOrderRepo) GetVoucherOrderByID(ctx context.Context, orderID 
 	return nil, nil
 }
 
+func (m *mockVoucherOrderRepo) GetVoucherOrdersByIDs(ctx context.Context, orderIDs []uint64) ([]*VoucherOrder, error) {
+	if m.getVoucherOrdersByIDsFunc != nil {
+		return m.getVoucherOrdersByIDsFunc(ctx, orderIDs)
+	}
+	return nil, nil
+}
+
 type mockSeckillVoucherRepo struct {
 	getSeckillVoucherByIDFunc func(ctx context.Context, voucherID uint64) (*seckillvoucher.SeckillVoucher, error)
 	deductStockFunc           func(ctx context.Context, voucherID uint64) (bool, error)
+	deductStockBatchFunc      func(ctx context.Context, voucherID uint64, count int) (bool, error)
 }
 
 func (m *mockSeckillVoucherRepo) GetSeckillVoucherByID(ctx context.Context, voucherID uint64) (*seckillvoucher.SeckillVoucher, error) {
@@ -66,6 +83,13 @@ func (m *mockSeckillVoucherRepo) GetSeckillVoucherByID(ctx context.Context, vouc
 func (m *mockSeckillVoucherRepo) DeductStock(ctx context.Context, voucherID uint64) (bool, error) {
 	if m.deductStockFunc != nil {
 		return m.deductStockFunc(ctx, voucherID)
+	}
+	return true, nil
+}
+
+func (m *mockSeckillVoucherRepo) DeductStockBatch(ctx context.Context, voucherID uint64, count int) (bool, error) {
+	if m.deductStockBatchFunc != nil {
+		return m.deductStockBatchFunc(ctx, voucherID, count)
 	}
 	return true, nil
 }
@@ -633,6 +657,386 @@ func TestService_DLQRequiresCurrentOwnerAndSuccessfulAppend(t *testing.T) {
 	require.NoError(t, err)
 	require.Equal(t, msg.ID, dead[0].Values["original_id"])
 	require.JSONEq(t, `{"order_id":"invalid","extra":"original"}`, strVal(dead[0].Values["payload"]))
+}
+
+// =============================================================================
+// Batch stream consumption
+// =============================================================================
+
+func deliverOrderMessages(t *testing.T, ctx context.Context, rdb redis.Cmdable, consumer string, batch []map[string]string) []redis.XMessage {
+	t.Helper()
+	err := rdb.XGroupCreateMkStream(ctx, StreamOrderKey, StreamGroupName, "0").Err()
+	if err != nil && !redis.HasErrorPrefix(err, "BUSYGROUP") {
+		require.NoError(t, err)
+	}
+	for _, values := range batch {
+		_, err := rdb.XAdd(ctx, &redis.XAddArgs{Stream: StreamOrderKey, Values: values}).Result()
+		require.NoError(t, err)
+	}
+	streams, err := rdb.XReadGroup(ctx, &redis.XReadGroupArgs{
+		Group:    StreamGroupName,
+		Consumer: consumer,
+		Streams:  []string{StreamOrderKey, ">"},
+		Count:    int64(len(batch)),
+		Block:    -1,
+	}).Result()
+	require.NoError(t, err)
+	require.Len(t, streams, 1)
+	require.Len(t, streams[0].Messages, len(batch))
+	return streams[0].Messages
+}
+
+func orderMsgValues(orderID, userID, voucherID uint64) map[string]string {
+	return map[string]string{
+		"order_id":   strconv.FormatUint(orderID, 10),
+		"user_id":    strconv.FormatUint(userID, 10),
+		"voucher_id": strconv.FormatUint(voucherID, 10),
+	}
+}
+
+func TestService_BatchNormalCommit(t *testing.T) {
+	svc, orderRepo, seckillRepo, txMgr, _ := setUpVoucherOrderService(t)
+	ctx := t.Context()
+	const consumer = "order-new-batch"
+
+	msgs := deliverOrderMessages(t, ctx, svc.rdb, consumer, []map[string]string{
+		orderMsgValues(101, 1, 100),
+		orderMsgValues(102, 2, 100),
+		orderMsgValues(103, 3, 100),
+	})
+
+	var txCount, singleCalls, batchCalls int
+	var batchInserted []uint64
+	var deductedVoucher uint64
+	var deductedCount int
+
+	txMgr.transactionFunc = func(ctx context.Context, fn func(context.Context) error) error {
+		txCount++
+		return fn(ctx)
+	}
+	orderRepo.createVoucherOrderFunc = func(context.Context, *VoucherOrder) error {
+		singleCalls++
+		return nil
+	}
+	orderRepo.createVoucherOrdersFunc = func(_ context.Context, orders []*VoucherOrder) error {
+		batchCalls++
+		for _, o := range orders {
+			batchInserted = append(batchInserted, o.ID)
+		}
+		return nil
+	}
+	seckillRepo.deductStockBatchFunc = func(_ context.Context, voucherID uint64, count int) (bool, error) {
+		deductedVoucher = voucherID
+		deductedCount = count
+		return true, nil
+	}
+
+	svc.processNewMessages(ctx, consumer, msgs)
+
+	require.Equal(t, 1, txCount)
+	require.Equal(t, 0, singleCalls)
+	require.Equal(t, 1, batchCalls)
+	require.Equal(t, []uint64{101, 102, 103}, batchInserted)
+	require.Equal(t, uint64(100), deductedVoucher)
+	require.Equal(t, 3, deductedCount)
+	assertOrderStreamState(t, ctx, svc.rdb, 0, 0)
+
+	// Batch locks must be released after commit.
+	for _, uid := range []string{"1", "2", "3"} {
+		exists, err := svc.rdb.Exists(ctx, LockOrderKey+uid).Result()
+		require.NoError(t, err)
+		require.Zero(t, exists)
+	}
+}
+
+func TestService_BatchGroupingPreservesOrderAndSplitsProperly(t *testing.T) {
+	svc, orderRepo, seckillRepo, _, _ := setUpVoucherOrderService(t)
+	ctx := t.Context()
+	const consumer = "order-new-group"
+
+	// [v100/u1, v100/u2] -> batch(2)
+	// [v200/u3]          -> single(1)
+	// [invalid]          -> DLQ
+	// [v100/u4, v100/u5] -> batch(2), split before duplicate user u4
+	// [v100/u4]          -> single(1)
+	msgs := deliverOrderMessages(t, ctx, svc.rdb, consumer, []map[string]string{
+		orderMsgValues(201, 1, 100),
+		orderMsgValues(202, 2, 100),
+		orderMsgValues(203, 3, 200),
+		{"order_id": "bad"},
+		orderMsgValues(204, 4, 100),
+		orderMsgValues(205, 5, 100),
+		orderMsgValues(206, 4, 100),
+	})
+
+	var events []string
+	orderRepo.createVoucherOrdersFunc = func(_ context.Context, orders []*VoucherOrder) error {
+		events = append(events, "batch:"+strconv.Itoa(len(orders))+":v"+strconv.FormatUint(orders[0].VoucherID, 10))
+		return nil
+	}
+	orderRepo.createVoucherOrderFunc = func(_ context.Context, order *VoucherOrder) error {
+		events = append(events, "single:"+strconv.FormatUint(order.ID, 10))
+		return nil
+	}
+	seckillRepo.deductStockBatchFunc = func(context.Context, uint64, int) (bool, error) { return true, nil }
+	seckillRepo.deductStockFunc = func(context.Context, uint64) (bool, error) { return true, nil }
+
+	svc.processNewMessages(ctx, consumer, msgs)
+
+	require.Equal(t, []string{
+		"batch:2:v100",
+		"single:203",
+		"batch:2:v100",
+		"single:206",
+	}, events)
+	assertOrderStreamState(t, ctx, svc.rdb, 0, 1)
+}
+
+func TestService_BatchNoStockFallsBackToSingle(t *testing.T) {
+	svc, orderRepo, seckillRepo, txMgr, _ := setUpVoucherOrderService(t)
+	ctx := t.Context()
+	const consumer = "order-new-stock"
+
+	msgs := deliverOrderMessages(t, ctx, svc.rdb, consumer, []map[string]string{
+		orderMsgValues(301, 1, 100),
+		orderMsgValues(302, 2, 100),
+		orderMsgValues(303, 3, 100),
+		orderMsgValues(304, 4, 100),
+		orderMsgValues(305, 5, 100),
+	})
+
+	stock := 3
+	committed := make(map[uint64]*VoucherOrder)
+	var staged []*VoucherOrder
+	var batchAttempts int
+
+	txMgr.transactionFunc = func(ctx context.Context, fn func(context.Context) error) error {
+		staged = nil
+		err := fn(ctx)
+		if err != nil {
+			staged = nil
+			return err
+		}
+		for _, o := range staged {
+			committed[o.ID] = o
+		}
+		staged = nil
+		return nil
+	}
+	orderRepo.createVoucherOrdersFunc = func(_ context.Context, orders []*VoucherOrder) error {
+		batchAttempts++
+		staged = append(staged, orders...)
+		return nil
+	}
+	seckillRepo.deductStockBatchFunc = func(_ context.Context, _ uint64, count int) (bool, error) {
+		if stock < count {
+			return false, nil
+		}
+		stock -= count
+		return true, nil
+	}
+	orderRepo.createVoucherOrderFunc = func(_ context.Context, order *VoucherOrder) error {
+		staged = append(staged, order)
+		return nil
+	}
+	seckillRepo.deductStockFunc = func(context.Context, uint64) (bool, error) {
+		if stock <= 0 {
+			return false, nil
+		}
+		stock--
+		return true, nil
+	}
+
+	svc.processNewMessages(ctx, consumer, msgs)
+
+	require.Equal(t, 1, batchAttempts)
+	require.Equal(t, 0, stock)
+	require.Len(t, committed, 3)
+	require.Contains(t, committed, uint64(301))
+	require.Contains(t, committed, uint64(302))
+	require.Contains(t, committed, uint64(303))
+	// 3 succeeded and ACKed, 2 hit ErrNoStock and moved to DLQ.
+	assertOrderStreamState(t, ctx, svc.rdb, 0, 2)
+}
+
+func TestService_BatchDuplicateFallsBackToSingleWithoutDoubleDeduct(t *testing.T) {
+	svc, orderRepo, seckillRepo, txMgr, _ := setUpVoucherOrderService(t)
+	ctx := t.Context()
+	const consumer = "order-new-dup"
+
+	msgs := deliverOrderMessages(t, ctx, svc.rdb, consumer, []map[string]string{
+		orderMsgValues(401, 1, 100),
+		orderMsgValues(402, 2, 100), // already committed earlier (redelivery)
+		orderMsgValues(403, 3, 100),
+	})
+
+	stock := 5
+	committed := map[uint64]*VoucherOrder{
+		402: {ID: 402, UserID: 2, VoucherID: 100},
+	}
+	var staged []*VoucherOrder
+	var batchDeductCalls int
+
+	txMgr.transactionFunc = func(ctx context.Context, fn func(context.Context) error) error {
+		staged = nil
+		err := fn(ctx)
+		if err != nil {
+			staged = nil
+			return err
+		}
+		for _, o := range staged {
+			committed[o.ID] = o
+		}
+		staged = nil
+		return nil
+	}
+	orderRepo.createVoucherOrdersFunc = func(_ context.Context, orders []*VoucherOrder) error {
+		for _, o := range orders {
+			if _, exists := committed[o.ID]; exists {
+				return &mysql.MySQLError{Number: 1062}
+			}
+		}
+		staged = append(staged, orders...)
+		return nil
+	}
+	seckillRepo.deductStockBatchFunc = func(context.Context, uint64, int) (bool, error) {
+		batchDeductCalls++
+		return true, nil
+	}
+	orderRepo.createVoucherOrderFunc = func(_ context.Context, order *VoucherOrder) error {
+		if _, exists := committed[order.ID]; exists {
+			return &mysql.MySQLError{Number: 1062}
+		}
+		staged = append(staged, order)
+		return nil
+	}
+	orderRepo.getVoucherOrderByIDFunc = func(_ context.Context, orderID uint64) (*VoucherOrder, error) {
+		return committed[orderID], nil
+	}
+	seckillRepo.deductStockFunc = func(context.Context, uint64) (bool, error) {
+		stock--
+		return true, nil
+	}
+
+	svc.processNewMessages(ctx, consumer, msgs)
+
+	require.Zero(t, batchDeductCalls, "duplicate insert must abort before batch stock deduction")
+	require.Equal(t, 3, stock, "stock must only be deducted for the 2 genuinely new orders")
+	require.Len(t, committed, 3)
+	assertOrderStreamState(t, ctx, svc.rdb, 0, 0)
+}
+
+func TestService_BatchUnknownCommitVerifiesIdentityBeforeAck(t *testing.T) {
+	t.Run("acks only found and identity-matched orders", func(t *testing.T) {
+		svc, orderRepo, _, txMgr, _ := setUpVoucherOrderService(t)
+		ctx := t.Context()
+		const consumer = "order-new-unknown"
+
+		msgs := deliverOrderMessages(t, ctx, svc.rdb, consumer, []map[string]string{
+			orderMsgValues(501, 1, 100), // found & matches -> ACK
+			orderMsgValues(502, 2, 100), // not found -> stay in PEL
+			orderMsgValues(503, 3, 100), // found with wrong user_id -> stay in PEL
+		})
+
+		txMgr.transactionFunc = func(ctx context.Context, fn func(context.Context) error) error {
+			if err := fn(ctx); err != nil {
+				return err
+			}
+			return context.DeadlineExceeded
+		}
+		orderRepo.getVoucherOrdersByIDsFunc = func(_ context.Context, orderIDs []uint64) ([]*VoucherOrder, error) {
+			require.ElementsMatch(t, []uint64{501, 502, 503}, orderIDs)
+			return []*VoucherOrder{
+				{ID: 501, UserID: 1, VoucherID: 100},
+				{ID: 503, UserID: 999, VoucherID: 100},
+			}, nil
+		}
+
+		svc.processNewMessages(ctx, consumer, msgs)
+
+		// Only 501 is ACKed; 502 and 503 remain in PEL without retry increments.
+		assertOrderStreamState(t, ctx, svc.rdb, 2, 0)
+		for _, msg := range msgs[1:] {
+			require.ErrorIs(t, svc.rdb.HGet(ctx, RetryKey, msg.ID).Err(), redis.Nil)
+		}
+	})
+
+	t.Run("leaves entire batch in PEL when lookup fails", func(t *testing.T) {
+		svc, orderRepo, _, txMgr, _ := setUpVoucherOrderService(t)
+		ctx := t.Context()
+		const consumer = "order-new-unknown-err"
+
+		msgs := deliverOrderMessages(t, ctx, svc.rdb, consumer, []map[string]string{
+			orderMsgValues(601, 1, 100),
+			orderMsgValues(602, 2, 100),
+		})
+
+		txMgr.transactionFunc = func(ctx context.Context, fn func(context.Context) error) error {
+			if err := fn(ctx); err != nil {
+				return err
+			}
+			return context.DeadlineExceeded
+		}
+		orderRepo.getVoucherOrdersByIDsFunc = func(context.Context, []uint64) ([]*VoucherOrder, error) {
+			return nil, errors.New("primary db unavailable")
+		}
+
+		svc.processNewMessages(ctx, consumer, msgs)
+
+		assertOrderStreamState(t, ctx, svc.rdb, 2, 0)
+	})
+}
+
+func TestService_WithConsumerBatchSizeOneUsesSinglePath(t *testing.T) {
+	mr := miniredis.RunT(t)
+	rdb := redis.NewClient(&redis.Options{Addr: mr.Addr()})
+	t.Cleanup(func() { require.NoError(t, rdb.Close()) })
+
+	orderRepo := new(mockVoucherOrderRepo)
+	seckillRepo := new(mockSeckillVoucherRepo)
+	txMgr := new(mockTxManager)
+	svc := NewService(orderRepo, seckillRepo, rdb, idgen.NewRedisIDWorker(rdb), txMgr, WithConsumerBatchSize(1))
+	require.Equal(t, 1, svc.newMessageBatchSize())
+
+	ctx, cancel := context.WithTimeout(t.Context(), 3*time.Second)
+	defer cancel()
+	require.NoError(t, rdb.XGroupCreateMkStream(ctx, StreamOrderKey, StreamGroupName, "0").Err())
+	_, err := rdb.XAdd(ctx, &redis.XAddArgs{Stream: StreamOrderKey, Values: orderMsgValues(701, 1, 100)}).Result()
+	require.NoError(t, err)
+	_, err = rdb.XAdd(ctx, &redis.XAddArgs{Stream: StreamOrderKey, Values: orderMsgValues(702, 2, 100)}).Result()
+	require.NoError(t, err)
+
+	var singleCount atomic.Int32
+	done := make(chan struct{})
+	orderRepo.createVoucherOrdersFunc = func(context.Context, []*VoucherOrder) error {
+		t.Error("batch insert must not be called when consumer batch size is 1")
+		return nil
+	}
+	orderRepo.createVoucherOrderFunc = func(context.Context, *VoucherOrder) error {
+		if singleCount.Add(1) == 2 {
+			close(done)
+		}
+		return nil
+	}
+
+	consumerCtx, stopConsumer := context.WithCancel(ctx)
+	finished := make(chan struct{})
+	go func() {
+		defer close(finished)
+		svc.consumeNewMessages(consumerCtx, "order-new-single")
+	}()
+
+	select {
+	case <-done:
+	case <-ctx.Done():
+		t.Fatal("consumer with batch size 1 did not process both orders")
+	}
+	require.Eventually(t, func() bool {
+		pending, err := rdb.XPending(ctx, StreamOrderKey, StreamGroupName).Result()
+		return err == nil && pending.Count == 0
+	}, time.Second, 10*time.Millisecond)
+	stopConsumer()
+	<-finished
 }
 
 // =============================================================================

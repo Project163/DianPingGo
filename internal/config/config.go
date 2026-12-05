@@ -11,10 +11,16 @@ var GlobalConfig *Config
 
 // Config 核心配置结构体，包含服务器、MySQL和Redis
 type Config struct {
-	Server ServerConfig `mapstructure:"server"`
-	MySql  MySqlConfig  `mapstructure:"mysql"`
-	Redis  RedisConfig  `mapstructure:"redis"`
-	Upload UploadConfig `mapstructure:"upload"`
+	Server       ServerConfig       `mapstructure:"server"`
+	MySql        MySqlConfig        `mapstructure:"mysql"`
+	Redis        RedisConfig        `mapstructure:"redis"`
+	Upload       UploadConfig       `mapstructure:"upload"`
+	VoucherOrder VoucherOrderConfig `mapstructure:"voucher_order"`
+}
+
+// VoucherOrderConfig 优惠券订单消费配置
+type VoucherOrderConfig struct {
+	ConsumerBatchSize int `mapstructure:"consumer_batch_size"`
 }
 
 // ServerConfig 服务器配置结构体，包含端口和模式
@@ -82,6 +88,9 @@ func InitConfig(filePath string) (*Config, error) {
 	viper.SetDefault("redis.write_timeout", 3)
 	viper.SetDefault("redis.pool_timeout", 4)
 	viper.SetDefault("redis.max_retries", 3)
+
+	viper.SetDefault("voucher_order.consumer_batch_size", 8)
+	_ = viper.BindEnv("voucher_order.consumer_batch_size", "VOUCHER_ORDER_CONSUMER_BATCH_SIZE")
 
 	if err := viper.ReadInConfig(); err != nil {
 		return nil, fmt.Errorf("读取配置文件失败：%w", err)

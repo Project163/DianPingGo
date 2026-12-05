@@ -27,13 +27,22 @@ import (
 
 type mockVoucherOrderRepoForHandler struct {
 	createVoucherOrderFunc    func(ctx context.Context, order *VoucherOrder) error
+	createVoucherOrdersFunc   func(ctx context.Context, orders []*VoucherOrder) error
 	countByUserAndVoucherFunc func(ctx context.Context, userID uint64, voucherID uint64) (int64, error)
 	getVoucherOrderByIDFunc   func(ctx context.Context, orderID uint64) (*VoucherOrder, error)
+	getVoucherOrdersByIDsFunc func(ctx context.Context, orderIDs []uint64) ([]*VoucherOrder, error)
 }
 
 func (m *mockVoucherOrderRepoForHandler) CreateVoucherOrder(ctx context.Context, order *VoucherOrder) error {
 	if m.createVoucherOrderFunc != nil {
 		return m.createVoucherOrderFunc(ctx, order)
+	}
+	return nil
+}
+
+func (m *mockVoucherOrderRepoForHandler) CreateVoucherOrders(ctx context.Context, orders []*VoucherOrder) error {
+	if m.createVoucherOrdersFunc != nil {
+		return m.createVoucherOrdersFunc(ctx, orders)
 	}
 	return nil
 }
@@ -52,6 +61,13 @@ func (m *mockVoucherOrderRepoForHandler) GetVoucherOrderByID(ctx context.Context
 	return nil, nil
 }
 
+func (m *mockVoucherOrderRepoForHandler) GetVoucherOrdersByIDs(ctx context.Context, orderIDs []uint64) ([]*VoucherOrder, error) {
+	if m.getVoucherOrdersByIDsFunc != nil {
+		return m.getVoucherOrdersByIDsFunc(ctx, orderIDs)
+	}
+	return nil, nil
+}
+
 type mockSeckillVoucherRepoForHandler struct{}
 
 func (m *mockSeckillVoucherRepoForHandler) GetSeckillVoucherByID(ctx context.Context, voucherID uint64) (*seckillvoucher.SeckillVoucher, error) {
@@ -59,6 +75,10 @@ func (m *mockSeckillVoucherRepoForHandler) GetSeckillVoucherByID(ctx context.Con
 }
 
 func (m *mockSeckillVoucherRepoForHandler) DeductStock(ctx context.Context, voucherID uint64) (bool, error) {
+	return true, nil
+}
+
+func (m *mockSeckillVoucherRepoForHandler) DeductStockBatch(ctx context.Context, voucherID uint64, count int) (bool, error) {
 	return true, nil
 }
 

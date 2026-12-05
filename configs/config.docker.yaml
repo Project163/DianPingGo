@@ -33,3 +33,6 @@ upload:
     - ".png"
     - ".gif"
     - ".webp"
+
+voucher_order:
+  consumer_batch_size: 8

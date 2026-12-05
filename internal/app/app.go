@@ -135,7 +135,14 @@ func (a *App) Start() error {
 	voucherHandler := voucher.NewHandler(voucherSrv)
 
 	voucherOrderRepo := voucherorder.NewRepository(a.db)
-	a.voucherOrderSrv = voucherorder.NewService(voucherOrderRepo, seckillVoucherRepo, a.rdb, idgen.NewRedisIDWorker(a.rdb), txManager)
+	a.voucherOrderSrv = voucherorder.NewService(
+		voucherOrderRepo,
+		seckillVoucherRepo,
+		a.rdb,
+		idgen.NewRedisIDWorker(a.rdb),
+		txManager,
+		voucherorder.WithConsumerBatchSize(a.cfg.VoucherOrder.ConsumerBatchSize),
+	)
 	voucherOrderHandler := voucherorder.NewHandler(a.voucherOrderSrv)
 
 	uploadSrv := upload.NewService()

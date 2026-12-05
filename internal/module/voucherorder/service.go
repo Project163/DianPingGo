@@ -20,13 +20,16 @@ import (
 
 type VoucherOrderRepository interface {
 	CreateVoucherOrder(ctx context.Context, order *VoucherOrder) error
+	CreateVoucherOrders(ctx context.Context, orders []*VoucherOrder) error
 	CountByUserAndVoucher(ctx context.Context, userID uint64, voucherID uint64) (int64, error)
 	GetVoucherOrderByID(ctx context.Context, orderID uint64) (*VoucherOrder, error)
+	GetVoucherOrdersByIDs(ctx context.Context, orderIDs []uint64) ([]*VoucherOrder, error)
 }
 
 type SeckillVoucherRepository interface {
 	GetSeckillVoucherByID(ctx context.Context, voucherID uint64) (*seckillvoucher.SeckillVoucher, error)
 	DeductStock(ctx context.Context, voucherID uint64) (bool, error)
+	DeductStockBatch(ctx context.Context, voucherID uint64, count int) (bool, error)
 }
 
 var SeckillLuaScript = redis.NewScript(`
@@ -92,34 +95,34 @@ if stock <= 0 then
     return 1
 end
 
-local result_hincrby = redis.pcall('HINCRBY', activityKey, 'stock', -1)
-if type(result_hincrby) == 'table' and result_hincrby.err then
-	return 7
-end
-
-local result_sadd = redis.pcall('SADD', orderKey, userId)
-if type(result_sadd) == 'table' and result_sadd.err then
-	local restored = redis.pcall('HINCRBY', activityKey, 'stock', 1)
-	if type(restored) == 'table' and restored.err then
-		return 8
-	end
-	return 7
-end
-
-local result_xadd = redis.pcall('XADD', streamKey, '*',
+-- 1. 优先执行内存开销最大的 XADD，若因 OOM 失败直接返回，零回滚
+local msgId = redis.pcall('XADD', streamKey, '*',
     'user_id', userId,
     'voucher_id', voucherId,
     'order_id', orderId)
-if type(result_xadd) == 'table' and result_xadd.err then
-	local restored = redis.pcall('HINCRBY', activityKey, 'stock', 1)
-	local removed = redis.pcall('SREM', orderKey, userId)
-	if type(restored) == 'table' and restored.err then
-		return 8
-	end
-	if type(removed) == 'table' and removed.err then
-		return 8
-	end
-	return 7
+if type(msgId) == 'table' and msgId.err then
+    return 7
+end
+
+-- 2. 记录已抢用户，失败则利用刚生成的 msgId 清理 Stream 消息
+local resSadd = redis.pcall('SADD', orderKey, userId)
+if type(resSadd) == 'table' and resSadd.err then
+    local delOk = redis.pcall('XDEL', streamKey, msgId)
+    if type(delOk) == 'table' and delOk.err then
+        return 8
+    end
+    return 7
+end
+
+-- 3. 原地扣减库存（不额外申请内存，基本不会失败）
+local resDecr = redis.pcall('HINCRBY', activityKey, 'stock', -1)
+if type(resDecr) == 'table' and resDecr.err then
+    local remOk = redis.pcall('SREM', orderKey, userId)
+    local delOk = redis.pcall('XDEL', streamKey, msgId)
+    if (type(remOk) == 'table' and remOk.err) or (type(delOk) == 'table' and delOk.err) then
+        return 8
+    end
+    return 7
 end
 
 return 0
@@ -137,25 +140,52 @@ end
 `)
 
 type Service struct {
-	rdb         redis.Cmdable
-	repo        VoucherOrderRepository
-	seckillRepo SeckillVoucherRepository
-	idWorker    *idgen.RedisIDWorker
-	txManager   tx.Manager
+	rdb               redis.Cmdable
+	repo              VoucherOrderRepository
+	seckillRepo       SeckillVoucherRepository
+	idWorker          *idgen.RedisIDWorker
+	txManager         tx.Manager
+	consumerBatchSize int
 
 	mu      sync.Mutex
 	workers sync.WaitGroup
 	cancel  context.CancelFunc
 }
 
-func NewService(repo VoucherOrderRepository, seckillRepo SeckillVoucherRepository, rdb redis.Cmdable, idWorker *idgen.RedisIDWorker, txManager tx.Manager) *Service {
-	return &Service{
-		repo:        repo,
-		seckillRepo: seckillRepo,
-		rdb:         rdb,
-		idWorker:    idWorker,
-		txManager:   txManager,
+type ServiceOption func(*Service)
+
+// WithConsumerBatchSize 配置新消息消费者的单次最大读取与组批条数，1 表示关闭批量退回单笔路径。
+func WithConsumerBatchSize(size int) ServiceOption {
+	return func(s *Service) {
+		if size < 1 {
+			size = 1
+		}
+		s.consumerBatchSize = size
 	}
+}
+
+func NewService(repo VoucherOrderRepository, seckillRepo SeckillVoucherRepository, rdb redis.Cmdable, idWorker *idgen.RedisIDWorker, txManager tx.Manager, opts ...ServiceOption) *Service {
+	svc := &Service{
+		repo:              repo,
+		seckillRepo:       seckillRepo,
+		rdb:               rdb,
+		idWorker:          idWorker,
+		txManager:         txManager,
+		consumerBatchSize: DefaultConsumerBatchSize,
+	}
+	for _, opt := range opts {
+		if opt != nil {
+			opt(svc)
+		}
+	}
+	return svc
+}
+
+func (s *Service) newMessageBatchSize() int {
+	if s.consumerBatchSize < 1 {
+		return 1
+	}
+	return s.consumerBatchSize
 }
 
 // Start 创建消费者组并启动订单消费。
@@ -276,6 +306,39 @@ func (s *Service) CreateVoucherOrder(ctx context.Context, order *VoucherOrder) e
 	return err
 }
 
+// CreateVoucherOrdersBatch 在同一事务中批量插入同券订单并一次性扣减对应库存。
+func (s *Service) CreateVoucherOrdersBatch(ctx context.Context, orders []*VoucherOrder) error {
+	if len(orders) == 0 {
+		return nil
+	}
+	voucherID := orders[0].VoucherID
+	for _, order := range orders[1:] {
+		if order.VoucherID != voucherID {
+			return &errmsg.ErrInvalidParam
+		}
+	}
+
+	readyToCommit := false
+	err := s.txManager.Transaction(ctx, func(ctx context.Context) error {
+		if err := s.repo.CreateVoucherOrders(ctx, orders); err != nil {
+			return err
+		}
+		ok, err := s.seckillRepo.DeductStockBatch(ctx, voucherID, len(orders))
+		if err != nil {
+			return err
+		}
+		if !ok {
+			return &errmsg.ErrNoStock
+		}
+		readyToCommit = true
+		return nil
+	})
+	if err != nil && readyToCommit {
+		return fmt.Errorf("%w: %w", errOrderStateUnknown, err)
+	}
+	return err
+}
+
 // GetVoucherOrderByID 根据订单 ID 查询优惠券订单。
 func (s *Service) GetVoucherOrderByID(ctx context.Context, orderID uint64) (*VoucherOrder, error) {
 	order, err := s.repo.GetVoucherOrderByID(ctx, orderID)
@@ -325,8 +388,7 @@ func (s *Service) HandleVoucherOrder(ctx context.Context, order *VoucherOrder) e
 	if err == nil {
 		return nil
 	}
-	var mysqlErr *mysql.MySQLError
-	duplicate := errors.As(err, &mysqlErr) && mysqlErr.Number == 1062
+	duplicate := isDuplicateKeyError(err)
 	if !duplicate && !errors.Is(err, errOrderStateUnknown) {
 		return err
 	}
@@ -364,6 +426,43 @@ func (s *Service) orderCommitted(ctx context.Context, order *VoucherOrder) (bool
 		return false, errOrderIDCollision
 	}
 	return true, nil
+}
+
+// verifyCommittedOrders 使用独立超时从主库核对一批订单是否已落库且身份完全匹配。
+func (s *Service) verifyCommittedOrders(ctx context.Context, orders []*VoucherOrder) (map[uint64]bool, error) {
+	ids := make([]uint64, len(orders))
+	for i, order := range orders {
+		ids[i] = order.ID
+	}
+
+	lookupCtx, cancel := context.WithTimeout(ctx, orderLookupTimeout)
+	defer cancel()
+
+	existingList, err := s.repo.GetVoucherOrdersByIDs(lookupCtx, ids)
+	if err != nil {
+		return nil, err
+	}
+
+	existingByID := make(map[uint64]*VoucherOrder, len(existingList))
+	for _, existing := range existingList {
+		if existing != nil {
+			existingByID[existing.ID] = existing
+		}
+	}
+
+	confirmed := make(map[uint64]bool, len(existingByID))
+	for _, order := range orders {
+		existing := existingByID[order.ID]
+		if existing != nil && existing.UserID == order.UserID && existing.VoucherID == order.VoucherID {
+			confirmed[order.ID] = true
+		}
+	}
+	return confirmed, nil
+}
+
+func isDuplicateKeyError(err error) bool {
+	var mysqlErr *mysql.MySQLError
+	return errors.As(err, &mysqlErr) && mysqlErr.Number == 1062
 }
 
 // ParseMessage 解析Redis Stream消息，将消息内容转换为VoucherOrder对象，便于后续处理

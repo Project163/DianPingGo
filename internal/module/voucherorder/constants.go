@@ -18,10 +18,11 @@ const (
 	SeckillRedisError      = 7
 	SeckillUnexpectedError = 8
 
-	MaxRetries       = 3                    // 最大重试次数
-	RetryKey         = "stream:order:retry" // 重试计数的Redis key
-	DeadStreamKey    = "stream:order:dead"  // 死信队列的Redis key
-	PendingBatchSize = 5                    // 每轮最多领取的待处理消息数
+	MaxRetries               = 3                    // 最大重试次数
+	RetryKey                 = "stream:order:retry" // 重试计数的Redis key
+	DeadStreamKey            = "stream:order:dead"  // 死信队列的Redis key
+	PendingBatchSize         = 5                    // 每轮最多领取的待处理消息数
+	DefaultConsumerBatchSize = 8                    // 新消息消费者单次最多读取与组批条数
 
 	pendingScanInterval = time.Second
 	pendingMinIdle      = 30 * time.Second

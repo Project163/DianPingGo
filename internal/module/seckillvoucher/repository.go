@@ -70,3 +70,17 @@ func (r *Repository) DeductStock(ctx context.Context, voucherID uint64) (bool, e
 	}
 	return result.RowsAffected > 0, nil
 }
+
+// DeductStockBatch 一次性扣减指定数量的秒杀券库存，要求恰好更新 1 行。
+func (r *Repository) DeductStockBatch(ctx context.Context, voucherID uint64, count int) (bool, error) {
+	if count <= 0 {
+		return false, nil
+	}
+	result := r.getDB(ctx).Model(&SeckillVoucher{}).
+		Where("voucher_id = ? AND stock >= ?", voucherID, count).
+		Update("stock", gorm.Expr("stock - ?", count))
+	if result.Error != nil {
+		return false, result.Error
+	}
+	return result.RowsAffected == 1, nil
+}
