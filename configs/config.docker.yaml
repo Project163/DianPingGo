@@ -35,4 +35,4 @@ upload:
     - ".webp"
 
 voucher_order:
-  consumer_batch_size: 8
+  consumer_batch_size: 16
